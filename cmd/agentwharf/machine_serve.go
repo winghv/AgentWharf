@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/winghv/agentwharf/internal/worktree"
+	"github.com/winghv/agentwharf/masking"
 	"github.com/winghv/agentwharf/protocol"
 	_ "modernc.org/sqlite"
 	"nhooyr.io/websocket"
@@ -111,14 +113,24 @@ type machineServeDispatch struct {
 	HubWSURL                  string `json:"hub_ws_url"`
 	AdapterToken              string `json:"adapter_token"`
 	ClientToken               string `json:"client_token"`
+	EncryptionMode            string `json:"encryption_mode,omitempty"`
 	EncryptedFirstInstruction string `json:"first_instruction"`
+	PlaintextFirstInstruction string `json:"plaintext_first_instruction,omitempty"`
 	WorkingDirectory          string `json:"working_directory"`
+	WorkspaceMode             string `json:"workspace_mode,omitempty"`
+	WorktreeName              string `json:"worktree_name,omitempty"`
+	WorktreeBranch            string `json:"worktree_branch,omitempty"`
+	BaseRef                   string `json:"base_ref,omitempty"`
+	WorktreePath              string `json:"worktree_path,omitempty"`
+	RepoRoot                  string `json:"repo_root,omitempty"`
+	BaseOID                   string `json:"base_oid,omitempty"`
 	ModelID                   string `json:"model_id"`
 	ReasoningEffortID         string `json:"reasoning_effort_id"`
 	PermissionModeID          string `json:"permission_mode_id"`
 	ProviderSessionID         string `json:"provider_session_id,omitempty"`
 	AdapterExpiresAt          string `json:"adapter_expires_at"`
-	ClientExpiresAt           string `json:"client_expires_at"`
+	ClientExpiresAt           string                  `json:"client_expires_at"`
+	reportWorktree            machineWorktreeReporter `json:"-"`
 }
 
 type machinePendingClaim struct {
@@ -165,8 +177,14 @@ type machineAutoExchangeResponse struct {
 		HubWSURL                  string `json:"hub_ws_url"`
 		AdapterToken              string `json:"adapter_token"`
 		ClientToken               string `json:"client_token"`
+		FirstInstruction          string `json:"first_instruction"`
 		EncryptedFirstInstruction string `json:"encrypted_first_instruction"`
 		WorkingDirectory          string `json:"working_directory"`
+		WorkspaceMode             string `json:"workspace_mode"`
+		WorktreeName              string `json:"worktree_name"`
+		WorktreeBranch            string `json:"worktree_branch"`
+		BaseRef                   string `json:"base_ref"`
+		WorktreePath              string `json:"worktree_path"`
 		ModelID                   string `json:"model_id"`
 		ReasoningEffortID         string `json:"reasoning_effort_id"`
 		PermissionModeID          string `json:"permission_mode_id"`
@@ -177,7 +195,16 @@ type machineAutoExchangeResponse struct {
 	} `json:"data"`
 }
 
+type machineWorktreeReportPayload struct {
+	Status         string                `json:"status"`
+	ErrorCode      string                `json:"error_code,omitempty"`
+	WorktreeBranch string                `json:"worktree_branch,omitempty"`
+	WorktreePath   string                `json:"worktree_path,omitempty"`
+	DiffSummary    *worktree.DiffSummary `json:"diff_summary,omitempty"`
+}
+
 type machineSessionFailureReporter func(context.Context, string, string) error
+type machineWorktreeReporter func(context.Context, string, machineWorktreeReportPayload) error
 
 type machineTokenRefreshEnvelope struct {
 	Data struct {
@@ -308,6 +335,9 @@ func runMachineServe(ctx context.Context, cfg machineServeConfig, stdout, stderr
 		reportFailure := machineSessionFailureReporter(func(reportCtx context.Context, sessionID, reason string) error {
 			return reportMachineSessionStartFailure(reportCtx, client, credential, sessionID, reason)
 		})
+		handoff.reportWorktree = func(reportCtx context.Context, sessionID string, payload machineWorktreeReportPayload) error {
+			return reportMachineSessionWorktree(reportCtx, client, credential, sessionID, payload)
+		}
 		workers.Add(1)
 		go func(handoff machineServeDispatch, reportFailure machineSessionFailureReporter) {
 			defer workers.Done()
@@ -554,6 +584,9 @@ func dispatchClaim(ctx context.Context, cfg machineServeConfig, client *http.Cli
 	reportFailure := func(reportCtx context.Context, sessionID, reason string) error {
 		return reportMachineSessionStartFailure(reportCtx, client, credential, sessionID, reason)
 	}
+	handoff.reportWorktree = func(reportCtx context.Context, sessionID string, payload machineWorktreeReportPayload) error {
+		return reportMachineSessionWorktree(reportCtx, client, credential, sessionID, payload)
+	}
 	dispatchOutcome(ctx, cfg, handoff, stdout, stderr, adapters, func() {
 		recoveryGuard.release(claim.SessionID)
 	}, reportFailure, diagnostics)
@@ -627,10 +660,13 @@ func keepAdapterAlive(ctx context.Context, cfg machineServeConfig, handoff *mach
 		return errProviderSessionNotResumable
 	}
 	adapterCfg := serveWrapConfig(*handoff, cfg.StartupSmoke)
+	mode, modeErr := effectiveDispatchEncryptionMode(*handoff)
+	if modeErr != nil {
+		_, _ = fmt.Fprintf(stderr, "wharf machine serve: invalid dispatch mode for %s: %v\n", handoff.SessionID, modeErr)
+		return modeErr
+	}
 	var endpointRuntime *machineE2EERuntime
-	// Every machine-serve dispatch is Own Machine, including recovery handoffs
-	// with no first instruction. Empty content must never select legacy mode.
-	{
+	if mode == protocol.ContentModeRequired {
 		credential, err := loadMachineCredential()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "wharf machine serve: load machine credential for encrypted endpoint: %v\n", err)
@@ -688,6 +724,62 @@ func keepAdapterAlive(ctx context.Context, cfg machineServeConfig, handoff *mach
 		}
 		adapterCfg.ContentMode = protocol.ContentModeRequired
 		adapterCfg.e2eeRuntime = endpointRuntime
+	} else {
+		adapterCfg.ContentMode = protocol.ContentModeLegacy
+		if strings.TrimSpace(adapterCfg.WorkingDirectory) != "" {
+			info, statErr := os.Stat(adapterCfg.WorkingDirectory)
+			if statErr != nil || !info.IsDir() {
+				wdErr := fmt.Errorf("working directory %q is unavailable", adapterCfg.WorkingDirectory)
+				_, _ = fmt.Fprintf(stderr, "wharf machine serve: %v\n", wdErr)
+				if reportFailure != nil {
+					_ = reportFailure(ctx, handoff.SessionID, "working_directory_unavailable")
+				}
+				_ = removeMachineDispatch(handoff.ClaimID)
+				return wdErr
+			}
+		}
+		if handoff.WorkspaceMode == "worktree_isolated" {
+			wtName := handoff.WorktreeName
+			if wtName == "" && handoff.WorktreePath != "" {
+				wtName = filepath.Base(handoff.WorktreePath)
+			}
+			wtRes, wtErr := worktree.EnsureWorktree(ctx, worktree.EnsureRequest{
+				Dir:            adapterCfg.WorkingDirectory,
+				WorktreeName:   wtName,
+				WorktreeBranch: handoff.WorktreeBranch,
+				BaseRef:        handoff.BaseRef,
+			})
+			if wtErr != nil {
+				_, _ = fmt.Fprintf(stderr, "wharf machine serve: worktree setup for %s failed: %v\n", handoff.SessionID, wtErr)
+				if handoff.reportWorktree != nil {
+					_ = handoff.reportWorktree(ctx, handoff.SessionID, machineWorktreeReportPayload{
+						Status:         "failed",
+						ErrorCode:      classifyWorktreeErrorCode(wtErr),
+						WorktreeBranch: handoff.WorktreeBranch,
+						WorktreePath:   handoff.WorktreePath,
+					})
+				}
+				if reportFailure != nil {
+					_ = reportFailure(ctx, handoff.SessionID, "worktree_creation_failed")
+				}
+				_ = removeMachineDispatch(handoff.ClaimID)
+				return wtErr
+			}
+			handoff.RepoRoot = wtRes.RepoRoot
+			handoff.BaseOID = wtRes.BaseOID
+			handoff.WorktreePath = wtRes.WorktreePath
+			handoff.WorktreeBranch = wtRes.WorktreeBranch
+			handoff.BaseRef = wtRes.BaseRef
+			adapterCfg.WorkingDirectory = wtRes.WorktreePath
+			_ = saveMachineDispatch(*handoff)
+			if handoff.reportWorktree != nil {
+				_ = handoff.reportWorktree(ctx, handoff.SessionID, machineWorktreeReportPayload{
+					Status:         "ready",
+					WorktreeBranch: wtRes.WorktreeBranch,
+					WorktreePath:   wtRes.WorktreePath,
+				})
+			}
+		}
 	}
 	adapterCfg.Stderr = stderr
 	handoffMu := &sync.Mutex{}
@@ -794,6 +886,7 @@ func classifyAdapterFailure(ctx context.Context, handoff *machineServeDispatch, 
 	credentialAlive := dispatchCredentialAlive(*handoff)
 	if !machineServeAdapterShouldRestart(err, credentialAlive, restarts) {
 		if err == nil {
+			reportCompletedWorktreeSummary(ctx, handoff, stderr)
 			_ = removeMachineDispatch(handoff.ClaimID)
 			_, _ = fmt.Fprintf(stderr, "wharf machine serve: adapter for %s ended normally; not restarting\n", handoff.SessionID)
 			return nil, false
@@ -896,6 +989,85 @@ func reportMachineSessionStartFailure(ctx context.Context, client *http.Client, 
 	return nil
 }
 
+func reportMachineSessionWorktree(ctx context.Context, client *http.Client, credential machineCredential, sessionID string, payload machineWorktreeReportPayload) error {
+	if client == nil || strings.TrimSpace(sessionID) == "" {
+		return errors.New("machine worktree report is incomplete")
+	}
+	endpoint, err := cloudAPIEndpoint(credential.CloudAPIURL, "/machine-sessions/"+url.PathEscape(sessionID)+"/worktree-report")
+	if err != nil {
+		return err
+	}
+	status, body, err := postCloudAPIJSON(ctx, client, endpoint, credential.MachineToken, payload)
+	if err != nil {
+		return err
+	}
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		return newCloudStatusError("report machine session worktree", status, body)
+	}
+	return nil
+}
+
+func classifyWorktreeErrorCode(err error) string {
+	switch {
+	case errors.Is(err, worktree.ErrNotGitRepo):
+		return "not_git_repo"
+	case errors.Is(err, worktree.ErrInvalidBaseRef):
+		return "invalid_base_ref"
+	case errors.Is(err, worktree.ErrPathEscape), errors.Is(err, worktree.ErrInvalidName):
+		return "unsafe_worktree_path"
+	case errors.Is(err, worktree.ErrInvalidBranch):
+		return "invalid_worktree_branch"
+	case errors.Is(err, worktree.ErrWorktreeConflict):
+		return "worktree_conflict"
+	default:
+		return "worktree_creation_failed"
+	}
+}
+
+func reportCompletedWorktreeSummary(ctx context.Context, handoff *machineServeDispatch, stderr io.Writer) {
+	if handoff == nil || handoff.WorkspaceMode != "worktree_isolated" || handoff.reportWorktree == nil || handoff.WorktreePath == "" {
+		return
+	}
+	var secrets []string
+	for _, entry := range os.Environ() {
+		if _, val, ok := strings.Cut(entry, "="); ok && val != "" {
+			secrets = append(secrets, val)
+		}
+	}
+	summary, err := worktree.CollectDiffSummary(ctx, worktree.DiffRequest{
+		RepoRoot:       handoff.RepoRoot,
+		WorktreePath:   handoff.WorktreePath,
+		WorktreeBranch: handoff.WorktreeBranch,
+		BaseRef:        handoff.BaseRef,
+		Masker:         masking.New(secrets),
+	})
+	if err != nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "wharf machine serve: collect worktree diff summary for %s: %v\n", handoff.SessionID, err)
+		}
+		return
+	}
+	if reportErr := handoff.reportWorktree(ctx, handoff.SessionID, machineWorktreeReportPayload{
+		Status:         "completed",
+		WorktreeBranch: handoff.WorktreeBranch,
+		WorktreePath:   handoff.WorktreePath,
+		DiffSummary:    &summary,
+	}); reportErr != nil && stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "wharf machine serve: report worktree summary for %s: %v\n", handoff.SessionID, reportErr)
+	}
+}
+
+func effectiveDispatchEncryptionMode(d machineServeDispatch) (string, error) {
+	switch d.EncryptionMode {
+	case "", protocol.ContentModeRequired:
+		return protocol.ContentModeRequired, nil
+	case protocol.ContentModeLegacy:
+		return protocol.ContentModeLegacy, nil
+	default:
+		return "", fmt.Errorf("unsupported encryption_mode %q", d.EncryptionMode)
+	}
+}
+
 // exchangeAutoMachineClaim consumes the claim with the machine bearer alone and
 // returns the session-scoped credentials plus the first instruction.
 func exchangeAutoMachineClaim(ctx context.Context, client *http.Client, credential machineCredential, claim machinePendingClaim) (*machineServeDispatch, error) {
@@ -924,31 +1096,102 @@ func exchangeAutoMachineClaimReporting(ctx context.Context, client *http.Client,
 	}
 	data := response.Data
 	if data.SessionID == "" || data.HubWSURL == "" || data.AdapterToken == "" || data.ClientToken == "" ||
-		data.EncryptedFirstInstruction == "" || data.Delivery != "auto" || data.EncryptionMode != "required" || data.AdapterExpiresAt == "" || data.ClientExpiresAt == "" {
+		data.Delivery != "auto" || data.AdapterExpiresAt == "" || data.ClientExpiresAt == "" {
 		return nil, errors.New("claim exchange response is incomplete")
-	}
-	if data.WorkingDirectory != "" || data.ModelID != "" || data.ReasoningEffortID != "" || data.PermissionModeID != "" {
-		report("exchange_settings_unauthenticated")
-		return nil, errors.New("claim exchange contains unauthenticated launch settings")
-	}
-	if _, err := decodeEncryptedLaunchCarrier(data.EncryptedFirstInstruction); err != nil {
-		return nil, err
 	}
 	adapterExpiresAt := data.AdapterExpiresAt
 	clientExpiresAt := data.ClientExpiresAt
-	return &machineServeDispatch{
-		ClaimID:                   claim.ClaimID,
-		TaskID:                    claim.TaskID,
-		RunID:                     claim.RunID,
-		SessionID:                 data.SessionID,
-		Provider:                  data.Provider,
-		HubWSURL:                  data.HubWSURL,
-		AdapterToken:              data.AdapterToken,
-		ClientToken:               data.ClientToken,
-		EncryptedFirstInstruction: data.EncryptedFirstInstruction,
-		AdapterExpiresAt:          adapterExpiresAt,
-		ClientExpiresAt:           clientExpiresAt,
-	}, nil
+
+	switch data.EncryptionMode {
+	case protocol.ContentModeRequired:
+		if data.EncryptedFirstInstruction == "" || data.FirstInstruction != "" {
+			return nil, errors.New("claim exchange response is incomplete")
+		}
+		if data.WorkingDirectory != "" || data.ModelID != "" || data.ReasoningEffortID != "" || data.PermissionModeID != "" ||
+			data.WorkspaceMode != "" || data.WorktreeName != "" || data.WorktreeBranch != "" || data.BaseRef != "" || data.WorktreePath != "" {
+			report("exchange_settings_unauthenticated")
+			return nil, errors.New("claim exchange contains unauthenticated launch settings")
+		}
+		if _, err := decodeEncryptedLaunchCarrier(data.EncryptedFirstInstruction); err != nil {
+			return nil, err
+		}
+		return &machineServeDispatch{
+			ClaimID:                   claim.ClaimID,
+			TaskID:                    claim.TaskID,
+			RunID:                     claim.RunID,
+			SessionID:                 data.SessionID,
+			Provider:                  data.Provider,
+			HubWSURL:                  data.HubWSURL,
+			AdapterToken:              data.AdapterToken,
+			ClientToken:               data.ClientToken,
+			EncryptionMode:            protocol.ContentModeRequired,
+			EncryptedFirstInstruction: data.EncryptedFirstInstruction,
+			AdapterExpiresAt:          adapterExpiresAt,
+			ClientExpiresAt:           clientExpiresAt,
+		}, nil
+	case protocol.ContentModeLegacy:
+		if data.FirstInstruction == "" || data.EncryptedFirstInstruction != "" {
+			return nil, errors.New("claim exchange response is incomplete")
+		}
+		workingDir := data.WorkingDirectory
+		if strings.ContainsAny(workingDir, "\x00\r\n") {
+			return nil, errors.New("claim exchange working_directory is invalid")
+		}
+		if workingDir != "" {
+			workingDir = filepath.Clean(workingDir)
+		}
+		switch data.WorkspaceMode {
+		case "", "direct_lock", "worktree_isolated", "readonly":
+		default:
+			return nil, errors.New("claim exchange workspace_mode is unsupported")
+		}
+		worktreeName := strings.TrimSpace(data.WorktreeName)
+		if data.WorkspaceMode == "worktree_isolated" {
+			if workingDir == "" {
+				return nil, errors.New("worktree_isolated claim requires working_directory")
+			}
+			if worktreeName == "" && data.WorktreePath != "" {
+				worktreeName = filepath.Base(filepath.Clean(data.WorktreePath))
+			}
+			if err := worktree.ValidateWorktreeName(worktreeName); err != nil {
+				return nil, err
+			}
+			if data.WorktreeBranch != "" {
+				if err := worktree.ValidateBranchName(data.WorktreeBranch); err != nil {
+					return nil, err
+				}
+			}
+			if data.BaseRef != "" && (strings.HasPrefix(data.BaseRef, "-") || strings.Contains(data.BaseRef, "..") || strings.ContainsAny(data.BaseRef, " \t\r\n\x00")) {
+				return nil, worktree.ErrInvalidBaseRef
+			}
+		}
+		return &machineServeDispatch{
+			ClaimID:                   claim.ClaimID,
+			TaskID:                    claim.TaskID,
+			RunID:                     claim.RunID,
+			SessionID:                 data.SessionID,
+			Provider:                  data.Provider,
+			HubWSURL:                  data.HubWSURL,
+			AdapterToken:              data.AdapterToken,
+			ClientToken:               data.ClientToken,
+			EncryptionMode:            protocol.ContentModeLegacy,
+			PlaintextFirstInstruction: data.FirstInstruction,
+			WorkingDirectory:          workingDir,
+			WorkspaceMode:             data.WorkspaceMode,
+			WorktreeName:              worktreeName,
+			WorktreeBranch:            data.WorktreeBranch,
+			BaseRef:                   data.BaseRef,
+			WorktreePath:              data.WorktreePath,
+			ModelID:                   data.ModelID,
+			ReasoningEffortID:         data.ReasoningEffortID,
+			PermissionModeID:          data.PermissionModeID,
+			AdapterExpiresAt:          adapterExpiresAt,
+			ClientExpiresAt:           clientExpiresAt,
+		}, nil
+	default:
+		report("exchange_response_incomplete")
+		return nil, errors.New("claim exchange encryption_mode is unsupported")
+	}
 }
 
 // listPendingMachineClaims polls the platform for this machine's active
@@ -1003,7 +1246,9 @@ func recoverMachineSession(ctx context.Context, client *http.Client, credential 
 		return nil, err
 	}
 	providerSessionID := ""
-	for _, prior := range dispatches {
+	var matchedPrior *machineServeDispatch
+	for i := range dispatches {
+		prior := dispatches[i]
 		if prior.SessionID != session.SessionID || prior.Provider != session.Provider || prior.HubWSURL != credential.HubWSURL || prior.ProviderSessionID == "" {
 			continue
 		}
@@ -1011,9 +1256,14 @@ func recoverMachineSession(ctx context.Context, client *http.Client, credential 
 			return nil, fmt.Errorf("%w: conflicting native session identities", errProviderSessionNotResumable)
 		}
 		providerSessionID = prior.ProviderSessionID
+		matchedPrior = &dispatches[i]
 	}
-	if providerSessionID == "" {
+	if providerSessionID == "" || matchedPrior == nil {
 		return nil, fmt.Errorf("%w: original provider session id is missing", errProviderSessionNotResumable)
+	}
+	priorMode, modeErr := effectiveDispatchEncryptionMode(*matchedPrior)
+	if modeErr != nil {
+		return nil, modeErr
 	}
 	endpoint, err := cloudAPIEndpoint(credential.CloudAPIURL, "/machine-sessions/"+url.PathEscape(session.SessionID)+"/recover")
 	if err != nil {
@@ -1027,18 +1277,39 @@ func recoverMachineSession(ctx context.Context, client *http.Client, credential 
 	if err := decodeCloudAPIJSON(body, &response); err != nil {
 		return nil, fmt.Errorf("decode session recovery: %w", err)
 	}
-	if response.Data.Session.ID != session.SessionID || response.Data.Session.Provider != session.Provider || response.Data.HubWSURL != credential.HubWSURL || response.Data.AdapterToken == "" || response.Data.EncryptionMode != "required" || response.Data.ExpiresAt == "" {
+	recoveryMode := response.Data.EncryptionMode
+	if (recoveryMode != protocol.ContentModeRequired && recoveryMode != protocol.ContentModeLegacy) ||
+		response.Data.Session.ID != session.SessionID || response.Data.Session.Provider != session.Provider ||
+		response.Data.HubWSURL != credential.HubWSURL || response.Data.AdapterToken == "" || response.Data.ExpiresAt == "" {
 		return nil, errors.New("session recovery response is incomplete")
 	}
-	return &machineServeDispatch{
+	if recoveryMode != priorMode {
+		return nil, errors.New("session recovery encryption_mode mismatch")
+	}
+	recovered := &machineServeDispatch{
 		ClaimID:           "recovery:" + response.Data.Session.ID,
 		SessionID:         response.Data.Session.ID,
 		Provider:          response.Data.Session.Provider,
 		HubWSURL:          response.Data.HubWSURL,
 		AdapterToken:      response.Data.AdapterToken,
+		EncryptionMode:    recoveryMode,
 		AdapterExpiresAt:  response.Data.ExpiresAt,
 		ProviderSessionID: providerSessionID,
-	}, nil
+	}
+	if recoveryMode == protocol.ContentModeLegacy {
+		recovered.WorkingDirectory = matchedPrior.WorkingDirectory
+		recovered.WorkspaceMode = matchedPrior.WorkspaceMode
+		recovered.WorktreeName = matchedPrior.WorktreeName
+		recovered.WorktreeBranch = matchedPrior.WorktreeBranch
+		recovered.BaseRef = matchedPrior.BaseRef
+		recovered.WorktreePath = matchedPrior.WorktreePath
+		recovered.RepoRoot = matchedPrior.RepoRoot
+		recovered.BaseOID = matchedPrior.BaseOID
+		recovered.ModelID = matchedPrior.ModelID
+		recovered.ReasoningEffortID = matchedPrior.ReasoningEffortID
+		recovered.PermissionModeID = matchedPrior.PermissionModeID
+	}
+	return recovered, nil
 }
 
 // machineSessionHasLaunchEvidence reports whether this daemon can start an
@@ -1049,6 +1320,13 @@ func recoverMachineSession(ctx context.Context, client *http.Client, credential 
 // read-only: opening the full runtime here would write to the same SQLite file
 // the running adapter uses and could deadlock it.
 func machineSessionHasLaunchEvidence(ctx context.Context, credential machineCredential, sessionID string) bool {
+	if dispatches, err := loadMachineDispatches(); err == nil {
+		for _, d := range dispatches {
+			if d.SessionID == sessionID && d.EncryptionMode == protocol.ContentModeLegacy && d.ProviderSessionID != "" {
+				return true
+			}
+		}
+	}
 	account := machineLocalAccountBinding(credential)
 	if account == "" {
 		return false
@@ -1104,6 +1382,9 @@ func dispatchRecovery(ctx context.Context, cfg machineServeConfig, client *http.
 		}
 		_, _ = fmt.Fprintf(stderr, "wharf machine serve: persist recovery %s: %v\n", session.SessionID, err)
 		return
+	}
+	handoff.reportWorktree = func(reportCtx context.Context, sessionID string, payload machineWorktreeReportPayload) error {
+		return reportMachineSessionWorktree(reportCtx, client, credential, sessionID, payload)
 	}
 	startBackgroundAdapter(adapters, func() {
 		keepAdapterAlive(ctx, cfg, handoff, stdout, stderr, onDone, reportFailure, diagnostics)
@@ -1285,9 +1566,21 @@ func rememberProviderSession(handoff *machineServeDispatch, adapterCfg *wrapConf
 // claim, so a resend after a lost acknowledgement is a duplicate, never a
 // second delivery.
 func sendFirstInstructionWithRetry(ctx context.Context, handoff machineServeDispatch) error {
-	commandID, err := decodeEncryptedLaunchCarrier(handoff.EncryptedFirstInstruction)
+	mode, err := effectiveDispatchEncryptionMode(handoff)
 	if err != nil {
 		return err
+	}
+	var commandID string
+	if mode == protocol.ContentModeRequired {
+		commandID, err = decodeEncryptedLaunchCarrier(handoff.EncryptedFirstInstruction)
+		if err != nil {
+			return err
+		}
+	} else {
+		if handoff.ClaimID == "" || handoff.PlaintextFirstInstruction == "" || handoff.EncryptedFirstInstruction != "" {
+			return errors.New("legacy launch instruction is incomplete")
+		}
+		commandID = handoff.ClaimID + ":command"
 	}
 	delay := machineServeSenderRetryInitial
 	for {
@@ -1332,6 +1625,10 @@ func decodeEncryptedLaunchCarrier(raw string) (string, error) {
 // still-`starting` Session (attach-only admission, no event subscription)
 // yields to a fresh hello on the next attempt.
 func sendFirstInstruction(ctx context.Context, handoff machineServeDispatch, commandID string) error {
+	mode, err := effectiveDispatchEncryptionMode(handoff)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, machineServeSenderAttemptWindow)
 	defer cancel()
 	conn, _, err := websocket.Dial(ctx, handoff.HubWSURL, nil)
@@ -1341,12 +1638,16 @@ func sendFirstInstruction(ctx context.Context, handoff machineServeDispatch, com
 	defer conn.Close(websocket.StatusNormalClosure, "")
 	if err := writeCLIProtocolFrame(ctx, conn, &protocol.Hello{
 		ProtocolVersion: protocol.ProtocolVersionV2,
-		ContentMode:     protocol.ContentModeRequired,
+		ContentMode:     mode,
 		Role:            protocol.RoleClient,
 		Token:           handoff.ClientToken,
 		Subscriptions:   []protocol.Subscription{{SessionID: handoff.SessionID, LastSeq: 0}},
 	}); err != nil {
 		return fmt.Errorf("send client hello: %w", err)
+	}
+	instruction := handoff.EncryptedFirstInstruction
+	if mode == protocol.ContentModeLegacy {
+		instruction = handoff.PlaintextFirstInstruction
 	}
 	negotiated := false
 	for {
@@ -1359,13 +1660,16 @@ func sendFirstInstruction(ctx context.Context, handoff machineServeDispatch, com
 		}
 		switch typed := frame.(type) {
 		case *protocol.HelloAck:
-			if typed.ProtocolVersion != protocol.ProtocolVersionV2 || typed.ContentMode != protocol.ContentModeRequired || len(typed.Sessions) != 1 || typed.Sessions[0].SessionID != handoff.SessionID {
-				return errors.New("encrypted launch negotiation mismatch")
+			if typed.ProtocolVersion != protocol.ProtocolVersionV2 || typed.ContentMode != mode || len(typed.Sessions) != 1 || typed.Sessions[0].SessionID != handoff.SessionID {
+				if mode == protocol.ContentModeRequired {
+					return errors.New("encrypted launch negotiation mismatch")
+				}
+				return errors.New("legacy launch negotiation mismatch")
 			}
 			negotiated = true
 			for _, summary := range typed.Sessions {
 				if summary.SessionID == handoff.SessionID && serveInteractiveState(summary.State) {
-					return sendClientCommand(ctx, conn, handoff.SessionID, handoff.EncryptedFirstInstruction, commandID)
+					return sendClientCommandForMode(ctx, conn, handoff.SessionID, mode, instruction, commandID)
 				}
 			}
 		case *protocol.Event:
@@ -1378,7 +1682,7 @@ func sendFirstInstruction(ctx context.Context, handoff machineServeDispatch, com
 				}
 				_ = json.Unmarshal(typed.Payload, &payload)
 				if serveInteractiveState(payload.State) {
-					return sendClientCommand(ctx, conn, handoff.SessionID, handoff.EncryptedFirstInstruction, commandID)
+					return sendClientCommandForMode(ctx, conn, handoff.SessionID, mode, instruction, commandID)
 				}
 			}
 		case *protocol.Ping:
@@ -1390,15 +1694,44 @@ func sendFirstInstruction(ctx context.Context, handoff machineServeDispatch, com
 }
 
 func sendClientCommand(ctx context.Context, conn *websocket.Conn, sessionID, instruction, commandID string) error {
-	// Validate routing before any write, including callers bypassing the retry loop.
-	id, err := decodeEncryptedLaunchCarrier(instruction)
-	if err != nil || id != commandID {
-		return errors.New("encrypted launch carrier or command id is invalid")
+	return sendClientCommandForMode(ctx, conn, sessionID, protocol.ContentModeRequired, instruction, commandID)
+}
+
+func sendClientCommandForMode(ctx context.Context, conn *websocket.Conn, sessionID, mode, instruction, commandID string) error {
+	var payload []byte
+	switch mode {
+	case protocol.ContentModeRequired:
+		// Validate routing before any write, including callers bypassing the retry loop.
+		id, err := decodeEncryptedLaunchCarrier(instruction)
+		if err != nil || id != commandID {
+			return errors.New("encrypted launch carrier or command id is invalid")
+		}
+		payload = []byte(instruction)
+	case protocol.ContentModeLegacy:
+		if instruction == "" || commandID == "" {
+			return errors.New("legacy launch instruction or command id is invalid")
+		}
+		encoded, err := json.Marshal(map[string]any{
+			"content": []map[string]any{
+				{"kind": "text", "text": instruction},
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("encode legacy instruction payload: %w", err)
+		}
+		payload = encoded
+	default:
+		return fmt.Errorf("unsupported content_mode %q", mode)
 	}
-	payload := []byte(instruction)
-	if err := writeCLIProtocolFrame(ctx, conn, &protocol.Command{
+	cmd := &protocol.Command{
 		CommandID: commandID, Type: protocol.CommandSessionSend, SessionID: sessionID, Payload: payload,
-	}); err != nil {
+	}
+	if frameBytes, err := protocol.Encode(cmd); err != nil {
+		return fmt.Errorf("encode instruction frame: %w", err)
+	} else if len(frameBytes) > protocol.MaxWebSocketFrameBytes {
+		return fmt.Errorf("instruction frame exceeds maximum size (%d > %d)", len(frameBytes), protocol.MaxWebSocketFrameBytes)
+	}
+	if err := writeCLIProtocolFrame(ctx, conn, cmd); err != nil {
 		return fmt.Errorf("send instruction: %w", err)
 	}
 	for {
@@ -1434,7 +1767,7 @@ func serveInteractiveState(state string) bool {
 
 func isMachineRecoveryDispatch(handoff machineServeDispatch) bool {
 	return strings.HasPrefix(handoff.ClaimID, "recovery:") && handoff.TaskID == "" && handoff.RunID == "" &&
-		handoff.ClientToken == "" && handoff.EncryptedFirstInstruction == ""
+		handoff.ClientToken == "" && handoff.EncryptedFirstInstruction == "" && handoff.PlaintextFirstInstruction == ""
 }
 
 func dispatchCredentialAlive(handoff machineServeDispatch) bool {
@@ -1463,11 +1796,32 @@ func machineDispatchDir() (string, error) {
 	return filepath.Join(filepath.Dir(credentialPath), "dispatch"), nil
 }
 
-func saveMachineDispatch(dispatch machineServeDispatch) error {
-	if dispatch.EncryptedFirstInstruction != "" {
-		if _, err := decodeEncryptedLaunchCarrier(dispatch.EncryptedFirstInstruction); err != nil {
-			return err
+func validateDispatchPersistence(dispatch machineServeDispatch) error {
+	mode, err := effectiveDispatchEncryptionMode(dispatch)
+	if err != nil {
+		return err
+	}
+	switch mode {
+	case protocol.ContentModeRequired:
+		if dispatch.PlaintextFirstInstruction != "" {
+			return errors.New("required dispatch cannot store plaintext instruction")
 		}
+		if dispatch.EncryptedFirstInstruction != "" {
+			if _, err := decodeEncryptedLaunchCarrier(dispatch.EncryptedFirstInstruction); err != nil {
+				return err
+			}
+		}
+	case protocol.ContentModeLegacy:
+		if dispatch.EncryptedFirstInstruction != "" {
+			return errors.New("legacy dispatch cannot store encrypted launch carrier")
+		}
+	}
+	return nil
+}
+
+func saveMachineDispatch(dispatch machineServeDispatch) error {
+	if err := validateDispatchPersistence(dispatch); err != nil {
+		return err
 	}
 	dir, err := machineDispatchDir()
 	if err != nil {
@@ -1540,9 +1894,26 @@ func loadMachineDispatches() ([]machineServeDispatch, error) {
 			(!isMachineRecoveryDispatch(dispatch) && dispatch.ClientToken == "") {
 			return nil, fmt.Errorf("dispatch %s is incomplete", entry.Name())
 		}
-		if dispatch.EncryptedFirstInstruction != "" {
-			if _, err := decodeEncryptedLaunchCarrier(dispatch.EncryptedFirstInstruction); err != nil {
-				return nil, fmt.Errorf("dispatch %s has invalid encrypted launch carrier: %w", entry.Name(), err)
+		mode, err := effectiveDispatchEncryptionMode(dispatch)
+		if err != nil {
+			return nil, fmt.Errorf("dispatch %s has invalid encryption_mode: %w", entry.Name(), err)
+		}
+		switch mode {
+		case protocol.ContentModeRequired:
+			if dispatch.PlaintextFirstInstruction != "" {
+				return nil, fmt.Errorf("dispatch %s mixes required mode with plaintext instruction", entry.Name())
+			}
+			if dispatch.EncryptedFirstInstruction != "" {
+				if _, err := decodeEncryptedLaunchCarrier(dispatch.EncryptedFirstInstruction); err != nil {
+					return nil, fmt.Errorf("dispatch %s has invalid encrypted launch carrier: %w", entry.Name(), err)
+				}
+			}
+		case protocol.ContentModeLegacy:
+			if dispatch.EncryptedFirstInstruction != "" {
+				return nil, fmt.Errorf("dispatch %s mixes legacy mode with encrypted launch carrier", entry.Name())
+			}
+			if !isMachineRecoveryDispatch(dispatch) && dispatch.PlaintextFirstInstruction == "" {
+				return nil, fmt.Errorf("dispatch %s is missing plaintext first instruction", entry.Name())
 			}
 		}
 		dispatches = append(dispatches, dispatch)

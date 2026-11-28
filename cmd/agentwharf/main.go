@@ -37,6 +37,7 @@ import (
 	"github.com/winghv/agentwharf/auth/static"
 	"github.com/winghv/agentwharf/hub"
 	"github.com/winghv/agentwharf/internal/buildinfo"
+	"github.com/winghv/agentwharf/internal/worktree"
 	"github.com/winghv/agentwharf/masking"
 	"github.com/winghv/agentwharf/protocol"
 	"github.com/winghv/agentwharf/store"
@@ -175,6 +176,8 @@ func runWithInput(ctx context.Context, args []string, stdin io.Reader, stdout io
 		return runTrustedTerminalsCommand(ctx, args[1:], stdout)
 	case "attention-backfill":
 		return runAttentionBackfill(ctx, args[1:], stdout, stderr)
+	case "worktree":
+		return runWorktreeCommand(ctx, args[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stdout, "usage: wharf [pair]|serve|hub|wrap|claude|codex|dsh|pi|gemini|logout|trusted-terminals|version|upgrade|attention-backfill [options]\n")
 		_, _ = fmt.Fprintln(stdout, "  wharf            pair this machine with the default hub (reuses an existing pairing)")
@@ -501,6 +504,11 @@ type wrapConfig struct {
 	TrustScope       string
 	Session          bool
 	WorkingDirectory string
+	WorkspaceMode    string
+	WorktreeName     string
+	WorktreeBranch   string
+	BaseRef          string
+	MaxWorkers       int
 	LaunchSettings   wrapLaunchSettings
 	Stderr           io.Writer
 	Stdin            io.Reader
@@ -512,6 +520,7 @@ type wrapConfig struct {
 	ProviderSessionID   string
 	OnProviderSession   func(string)
 	OnAdapterCredential func(string, time.Time)
+	targetCoordinator   *targetJoinCoordinator
 }
 
 type heartbeatConfig struct {
@@ -632,6 +641,12 @@ func parseWrapConfig(args []string, stderr io.Writer) (wrapConfig, error) {
 	flags.BoolVar(&useJSONStream, "jsonstream", false, "read Claude stream-json lines from stdin")
 	flags.BoolVar(&cfg.StartupSmoke, "startup-smoke", false, "exit successfully after Provider admission and ACP initialization")
 	flags.IntVar(&cfg.ProtocolVersion, "protocol-version", cfg.ProtocolVersion, "Adapter protocol version (1 or 2)")
+	flags.StringVar(&cfg.WorkingDirectory, "working-directory", cfg.WorkingDirectory, "working directory for provider execution")
+	flags.StringVar(&cfg.WorkspaceMode, "workspace-mode", cfg.WorkspaceMode, "workspace isolation mode")
+	flags.StringVar(&cfg.WorktreeName, "worktree-name", cfg.WorktreeName, "isolated worktree name")
+	flags.StringVar(&cfg.WorktreeBranch, "worktree-branch", cfg.WorktreeBranch, "isolated worktree branch name")
+	flags.StringVar(&cfg.BaseRef, "base-ref", cfg.BaseRef, "base git ref for isolated worktree")
+	flags.IntVar(&cfg.MaxWorkers, "max-workers", cfg.MaxWorkers, "maximum concurrent workers for multi-session admission")
 	if err := flags.Parse(args); err != nil {
 		return wrapConfig{}, err
 	}
@@ -1157,6 +1172,24 @@ func runWrap(ctx context.Context, cfg wrapConfig, stdin io.Reader, pairOutput io
 		if err := cfg.e2eeRuntime.requireSession(ctx, cfg.SessionID); err != nil {
 			return cfg, err
 		}
+	}
+	if cfg.WorkspaceMode == "worktree_isolated" {
+		wtName := cfg.WorktreeName
+		if wtName == "" {
+			wtName = cfg.SessionID
+		}
+		wtRes, wtErr := worktree.EnsureWorktree(ctx, worktree.EnsureRequest{
+			Dir:            cfg.WorkingDirectory,
+			WorktreeName:   wtName,
+			WorktreeBranch: cfg.WorktreeBranch,
+			BaseRef:        cfg.BaseRef,
+		})
+		if wtErr != nil {
+			return cfg, wtErr
+		}
+		cfg.WorkingDirectory = wtRes.WorktreePath
+		cfg.WorktreeBranch = wtRes.WorktreeBranch
+		cfg.BaseRef = wtRes.BaseRef
 	}
 	conn, _, err := websocket.Dial(ctx, cfg.HubURL, nil)
 	if err != nil {
@@ -2107,6 +2140,16 @@ func runWrapProvider(ctx context.Context, cfg wrapConfig, connection *hubConnect
 		})
 	}()
 	var stopInProgress atomic.Bool
+	if cfg.ProtocolVersion == protocol.ProtocolVersionV2 && cfg.targetCoordinator == nil && !cfg.StartupSmoke {
+		coord, coordErr := newTargetJoinCoordinator(ctx, cfg, nil)
+		if coordErr != nil {
+			cancel()
+			stopProviderSupervisor(supervisor)
+			return coordErr
+		}
+		cfg.targetCoordinator = coord
+		defer coord.Wait()
+	}
 	go func() {
 		commandDone <- forwardHubCommandsToProvider(runCtx, connection.read, stdinWriter, writeFrame, observePong, rotation, startAdmission, supervisor, &stopInProgress, cfg)
 	}()
@@ -2420,6 +2463,16 @@ func runWrapACPProvider(ctx context.Context, cfg wrapConfig, connection *hubConn
 		})
 	}()
 	var stopInProgress atomic.Bool
+	if cfg.ProtocolVersion == protocol.ProtocolVersionV2 && cfg.targetCoordinator == nil && !cfg.StartupSmoke {
+		coord, coordErr := newTargetJoinCoordinator(ctx, cfg, nil)
+		if coordErr != nil {
+			cancel()
+			stopProviderSupervisor(supervisor)
+			return coordErr
+		}
+		cfg.targetCoordinator = coord
+		defer coord.Wait()
+	}
 	go func() {
 		commandDone <- forwardHubCommandsToACPProvider(runCtx, connection.read, stdinWriter, writeFrame, observePong, rotation, providerSessionID, 3, pendingPermissions, &permissionMu, responses, settingsTracker, &settingsMu, startAdmission, supervisor, &stopInProgress, cfg)
 	}()
@@ -3582,6 +3635,12 @@ func forwardHubCommandsToProvider(ctx context.Context, readFrame func(context.Co
 			if err := startAdmission.deliver(typed); err != nil {
 				return err
 			}
+		case *protocol.TargetJoinChallenge:
+			if cfg.targetCoordinator != nil {
+				if err := cfg.targetCoordinator.HandleChallenge(ctx, typed); err != nil && cfg.Stderr != nil {
+					_, _ = fmt.Fprintf(cfg.Stderr, "wharf target join %s failed: %v\n", typed.TargetSessionID, err)
+				}
+			}
 		case *protocol.Command:
 			if cfg.ContentMode == protocol.ContentModeRequired {
 				if typed.Type == protocol.CommandMembershipChange {
@@ -3711,6 +3770,12 @@ func forwardHubCommandsToACPProvider(ctx context.Context, readFrame func(context
 		case *protocol.ProviderStartPrepare, *protocol.ProviderStartAck:
 			if err := startAdmission.deliver(typed); err != nil {
 				return err
+			}
+		case *protocol.TargetJoinChallenge:
+			if cfg.targetCoordinator != nil {
+				if err := cfg.targetCoordinator.HandleChallenge(ctx, typed); err != nil && cfg.Stderr != nil {
+					_, _ = fmt.Fprintf(cfg.Stderr, "wharf target join %s failed: %v\n", typed.TargetSessionID, err)
+				}
 			}
 		case *protocol.Command:
 			if cfg.ContentMode == protocol.ContentModeRequired {
